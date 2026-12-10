@@ -1,0 +1,15 @@
+# Unreal Engine: generated folders, rebuilt automatically
+Binaries/
+Intermediate/
+DerivedDataCache/
+Saved/
+.vs/
+
+# Visual Studio files, regenerated from the .uproject
+*.sln
+*.slnx
+*.suo
+*.user
+*.VC.db
+*.opensdf
+*.sdf
