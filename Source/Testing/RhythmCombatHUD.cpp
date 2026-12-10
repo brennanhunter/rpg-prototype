@@ -2,8 +2,15 @@
 
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
+#include "HAL/IConsoleManager.h"
 #include "HAL/PlatformTime.h"
 #include "RhythmCombatController.h"
+#include "RhythmCombatStage.h"
+
+static TAutoConsoleVariable<int32> CVarHitMarkers(
+	TEXT("combat.HitMarkers"), 0, TEXT("1 = show the enemy's blows as markers on the track with parry and dodge bands, 0 = read the enemy's body instead"));
+static TAutoConsoleVariable<int32> CVarHeadWarning(
+	TEXT("combat.HeadWarning"), 0, TEXT("1 = show a warning mark over the enemy's head when its turn starts"));
 
 namespace
 {
@@ -68,8 +75,25 @@ void ARhythmCombatHUD::DrawHUD()
 	const float UI = H / 720.f; // scale everything from a 720p layout
 	const float CentreX = W * 0.5f;
 
-	// Backdrop so the track reads against any level.
-	DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.55f), 0.f, 0.f, W, H);
+	// The characters stand in the middle of the screen. The HUD keeps to a strip at the top and a block
+	// at the bottom, each on its own backdrop so it reads against any level.
+	const float TrackY = H - 196.f * UI;
+	const float TrackH = 64.f * UI;
+	const float BlockTop = TrackY - TrackH * 0.5f - 120.f * UI;
+	DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.45f), 0.f, 0.f, W, 172.f * UI);
+	// With the camera behind the hero the lower half is the hero's back, so the backdrop there is light
+	// and only the help text at the very bottom gets a dark strip.
+	const IConsoleVariable* CamModeVar = IConsoleManager::Get().FindConsoleVariable(TEXT("combat.CamMode"));
+	const bool bShoulderCam = CamModeVar && CamModeVar->GetInt() == 1;
+	if (bShoulderCam)
+	{
+		DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.22f), 0.f, BlockTop, W, H - BlockTop - 135.f * UI);
+		DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.55f), 0.f, H - 135.f * UI, W, 135.f * UI);
+	}
+	else
+	{
+		DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.55f), 0.f, BlockTop, W, H - BlockTop);
+	}
 
 	// Enemy health.
 	{
@@ -88,9 +112,46 @@ void ARhythmCombatHUD::DrawHUD()
 		}
 	}
 
+	// Distance line: the hero on the left, the enemy as many squares away as the distance.
+	if (ARhythmCombatController::SpacingOn() && !PC->IsCalibrating())
+	{
+		const int32 Cells = ARhythmCombatController::MaxDistance + 1;
+		const float Cell = 40.f * UI, Gap = 4.f * UI;
+		const float LineW = Cells * Cell + (Cells - 1) * Gap;
+		const float LineX = CentreX - LineW * 0.5f, LineY = 132.f * UI;
+		const int32 Dist = PC->GetDistance();
+		const int32 Reach = PC->GetAttack().Reach;
+		for (int32 i = 0; i < Cells; ++i)
+		{
+			const float X = LineX + i * (Cell + Gap);
+			FLinearColor Colour(0.16f, 0.16f, 0.18f);
+			if (i >= 1 && i <= Reach)
+			{
+				Colour = FLinearColor(0.12f, 0.32f, 0.16f); // squares the chosen attack can reach
+			}
+			if (i == 0)
+			{
+				Colour = FLinearColor(0.15f, 0.70f, 0.25f);
+			}
+			else if (i == Dist)
+			{
+				Colour = FLinearColor(0.80f, 0.15f, 0.15f);
+			}
+			DrawRect(Colour, X, LineY, Cell, Cell * 0.7f);
+			if (i == 0 || i == Dist)
+			{
+				DrawCentredText(i == 0 ? TEXT("You") : TEXT("Foe"), FLinearColor::White, X + Cell * 0.5f, LineY + 4.f * UI, 0.9f * UI);
+			}
+		}
+		const bool bInReach = Dist <= Reach;
+		DrawText(FString::Printf(TEXT("Distance %d"), Dist), FLinearColor::White, LineX - 130.f * UI, LineY + 2.f * UI, GEngine->GetLargeFont(), 1.1f * UI);
+		DrawText(FString::Printf(TEXT("%s reach %d: %s     Enemy reach %d"), *PC->GetAttack().Name, Reach,
+				bInReach ? TEXT("in reach") : TEXT("TOO FAR"), PC->GetEnemyReach()),
+			bInReach ? FLinearColor(0.6f, 0.9f, 0.6f) : FLinearColor(1.f, 0.5f, 0.3f),
+			LineX + LineW + 14.f * UI, LineY + 2.f * UI, GEngine->GetLargeFont(), 1.0f * UI);
+	}
+
 	// Track.
-	const float TrackY = H * 0.5f;
-	const float TrackH = 90.f * UI;
 	const float HitX = W * 0.22f;
 	const float TrackEndX = W * 0.95f;
 	const float PixelsPerSecond = (TrackEndX - HitX) / ARhythmCombatController::ScrollSeconds();
@@ -103,7 +164,7 @@ void ARhythmCombatHUD::DrawHUD()
 	const FAttackDef& Attack = PC->GetAttack();
 	const TArray<FLiveNote>& Live = PC->GetLiveNotes();
 	const TArray<FNoteResult>& Results = PC->GetResults();
-	const float NoteSize = 64.f * UI;
+	const float NoteSize = 48.f * UI;
 
 	if (PC->GetState() == ERhythmState::Playing)
 	{
@@ -128,18 +189,24 @@ void ARhythmCombatHUD::DrawHUD()
 			}
 			if (bRevealed)
 			{
-				DrawCentredText(TEXT("ALTERED!"), FLinearColor(1.f, 0.85f, 0.2f), CentreX, TrackY - TrackH * 0.5f - 120.f * UI, 2.2f * UI);
+				DrawCentredText(TEXT("ALTERED!"), FLinearColor(1.f, 0.85f, 0.2f), CentreX, BlockTop - 50.f * UI, 2.2f * UI);
 				const float Border = 6.f * UI;
 				DrawRect(FLinearColor::White, X - NoteSize * 0.5f - Border, TrackY - NoteSize * 0.5f - Border,
 					NoteSize + Border * 2.f, NoteSize + Border * 2.f);
 			}
 			DrawRect(ButtonColour(Button), X - NoteSize * 0.5f, TrackY - NoteSize * 0.5f, NoteSize, NoteSize);
-			DrawCentredText(ButtonLabel(Button), FLinearColor::White, X, TrackY - 16.f * UI, 2.f * UI);
+			DrawCentredText(ButtonLabel(Button), FLinearColor::White, X, TrackY - 13.f * UI, 1.6f * UI);
 		}
 	}
 
 	// Enemy attack: each hit waits at the far end while it winds up, then flies to the hit line.
-	if (PC->GetState() == ERhythmState::EnemyTurn)
+	if (PC->GetState() == ERhythmState::EnemyTurn && CVarHitMarkers.GetValueOnGameThread() == 0)
+	{
+		// No markers: the player defends by watching the enemy. Only the key reminder stays.
+		DrawCentredText(TEXT("S / RB: parry      A / gamepad B: dodge"),
+			FLinearColor(0.85f, 0.85f, 0.85f), CentreX, TrackY - TrackH * 0.5f - 22.f * UI, 1.0f * UI);
+	}
+	else if (PC->GetState() == ERhythmState::EnemyTurn)
 	{
 		const double Elapsed = FPlatformTime::Seconds() - PC->GetEnemyTurnStart();
 		const TArray<FEnemyHit>& Hits = PC->GetEnemyHits();
@@ -173,16 +240,16 @@ void ARhythmCombatHUD::DrawHUD()
 				Size *= 1.f + 0.15f * FMath::Sin(static_cast<float>(Elapsed) * 12.f);
 			}
 			DrawRect(FLinearColor(0.85f, 0.1f, 0.1f), X - Size * 0.5f, TrackY - Size * 0.5f, Size, Size);
-			DrawCentredText(TEXT("!"), FLinearColor::White, X, TrackY - 16.f * UI, 2.f * UI);
+			DrawCentredText(TEXT("!"), FLinearColor::White, X, TrackY - 13.f * UI, 1.6f * UI);
 		}
 		DrawCentredText(TEXT("S / RB: parry (yellow band)      A / gamepad B: dodge (blue band)"),
-			FLinearColor(0.85f, 0.85f, 0.85f), CentreX, TrackY - TrackH * 0.5f - 34.f * UI, 1.2f * UI);
+			FLinearColor(0.85f, 0.85f, 0.85f), CentreX, TrackY - TrackH * 0.5f - 22.f * UI, 1.0f * UI);
 	}
 
 	// Hero health and the last defence result.
 	{
 		const float BarW = W * 0.3f, BarH = 18.f * UI;
-		const float BarX = CentreX - BarW * 0.5f, BarY = H - 172.f * UI;
+		const float BarX = CentreX - BarW * 0.5f, BarY = H - 122.f * UI;
 		const float Pct = static_cast<float>(PC->GetHeroHealth()) / FMath::Max(1, PC->GetHeroMaxHealth());
 		DrawRect(FLinearColor(0.15f, 0.15f, 0.15f), BarX, BarY, BarW, BarH);
 		DrawRect(FLinearColor(0.15f, 0.70f, 0.25f), BarX, BarY, BarW * Pct, BarH);
@@ -190,7 +257,7 @@ void ARhythmCombatHUD::DrawHUD()
 			FLinearColor::White, BarX + BarW + 14.f * UI, BarY - 3.f * UI, GEngine->GetLargeFont(), 1.1f * UI);
 		if (!PC->GetDefenceText().IsEmpty())
 		{
-			DrawCentredText(PC->GetDefenceText(), FLinearColor(1.f, 0.85f, 0.2f), CentreX, BarY - 40.f * UI, 1.5f * UI);
+			DrawCentredText(PC->GetDefenceText(), FLinearColor(1.f, 0.85f, 0.2f), CentreX, BarY - 30.f * UI, 1.2f * UI);
 		}
 
 		// Transformation meter. It only fills for now; transforming is not built.
@@ -207,7 +274,7 @@ void ARhythmCombatHUD::DrawHUD()
 	{
 		const float Spacing = FMath::Min(150.f * UI, W * 0.8f / Attack.Notes.Num());
 		const float StartX = CentreX - Spacing * (Attack.Notes.Num() - 1) * 0.5f;
-		const float RowY = TrackY + TrackH * 0.5f + 40.f * UI;
+		const float RowY = TrackY - TrackH * 0.5f - 78.f * UI; // above the track; the hero bar is below it
 		for (int32 i = 0; i < Attack.Notes.Num(); ++i)
 		{
 			const float X = StartX + Spacing * i;
@@ -232,17 +299,17 @@ void ARhythmCombatHUD::DrawHUD()
 					}
 				}
 			}
-			DrawCentredText(ButtonLabel(Button), Colour, X, RowY, 2.f * UI);
-			DrawCentredText(Detail, Colour, X, RowY + 40.f * UI, 1.1f * UI);
+			DrawCentredText(ButtonLabel(Button), Colour, X, RowY, 1.5f * UI);
+			DrawCentredText(Detail, Colour, X, RowY + 26.f * UI, 1.0f * UI);
 		}
 	}
 
 	// Message and prompts.
-	DrawCentredText(PC->GetStatusText(), FLinearColor::White, CentreX, TrackY - TrackH * 0.5f - 70.f * UI, 1.8f * UI);
+	DrawCentredText(PC->GetStatusText(), FLinearColor::White, CentreX, BlockTop + 6.f * UI, 1.5f * UI);
 	if (PC->IsCalibrating())
 	{
 		DrawCentredText(TEXT("Timing test: tap any combo key as each marker reaches the line. The first 4 taps are warm-up and are not counted."),
-			FLinearColor(0.85f, 0.85f, 0.85f), CentreX, H - 130.f * UI, 1.2f * UI);
+			FLinearColor(0.85f, 0.85f, 0.85f), CentreX, H - 84.f * UI, 1.0f * UI);
 	}
 	else
 	{
@@ -250,36 +317,111 @@ void ARhythmCombatHUD::DrawHUD()
 			FString::Printf(TEXT("Attack: %s   (%d presses, %d ms a beat)   Full combo: %d damage   One short: %d"),
 				*Attack.Name, Attack.Notes.Num(), FMath::RoundToInt(Attack.BeatMs),
 				Attack.FullDamage, Attack.DamageFor(Attack.Notes.Num() - 1)),
-			FLinearColor(0.85f, 0.85f, 0.85f), CentreX, H - 130.f * UI, 1.3f * UI);
+			FLinearColor(0.85f, 0.85f, 0.85f), CentreX, H - 84.f * UI, 1.1f * UI);
 	}
 	if (!PC->IsBusy())
 	{
 		DrawCentredText(PC->IsCalibrating()
 				? TEXT("Start / Space: back to the fight     C: run the timing test again")
-				: TEXT("Start / Space: attack     Arrows left/right: change attack     G: change enemy     C: timing test"),
-			FLinearColor(0.75f, 0.75f, 0.75f), CentreX, H - 90.f * UI, 1.1f * UI);
-		DrawCentredText(TEXT("Keyboard: Q W E R D F = combo presses     S = parry     A = dodge"),
-			FLinearColor(0.6f, 0.6f, 0.6f), CentreX, H - 62.f * UI, 1.0f * UI);
+				: TEXT("Space: attack    Left/right: change attack    Up: step closer    Down: step back (at 6: flee)    G: enemy    C: timing test"),
+			FLinearColor(0.75f, 0.75f, 0.75f), CentreX, H - 62.f * UI, 0.9f * UI);
+		DrawCentredText(TEXT("Keyboard: Q W E R D F = combo presses     S = parry (hold your ground)     A = dodge (fall back one square)"),
+			FLinearColor(0.6f, 0.6f, 0.6f), CentreX, H - 42.f * UI, 0.9f * UI);
 	}
 	DrawCentredText(
 		FString::Printf(TEXT("Hit window: %d ms either side      Timing allowance: %d ms      Combos: %d (%d full)"),
 			FMath::RoundToInt(ARhythmCombatController::HitWindowMs()), FMath::RoundToInt(ARhythmCombatController::InputOffsetMs()),
 			PC->GetCombosUsed(), PC->GetFullCombos()),
-		FLinearColor(0.6f, 0.6f, 0.6f), CentreX, H - 34.f * UI, 1.0f * UI);
+		FLinearColor(0.6f, 0.6f, 0.6f), CentreX, H - 22.f * UI, 0.9f * UI);
+
+	// Command menu: what the hero can do this turn. Only Attack exists so far, so it is the one lit
+	// entry; the others are listed unlit to show where they will go.
+	if (PC->GetState() != ERhythmState::Playing && PC->GetState() != ERhythmState::EnemyTurn
+		&& !PC->IsCalibrating() && !PC->IsFightOver())
+	{
+		UFont* Font = GEngine->GetLargeFont();
+		const float MenuX = W * 0.60f, MenuY = 188.f * UI;
+		const float RowW = 210.f * UI, RowH = 34.f * UI, RowGap = 6.f * UI;
+		const float Pulse = 0.5f + 0.5f * FMath::Sin(static_cast<float>(FPlatformTime::Seconds()) * 5.f);
+		const TCHAR* Rows[] = { TEXT("Attack"), TEXT("Transform"), TEXT("Item") };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(Rows); ++i)
+		{
+			const float Y = MenuY + i * (RowH + RowGap);
+			const bool bLit = i == 0;
+			if (bLit)
+			{
+				// A soft glow behind the lit entry, breathing so the eye goes to it.
+				const float Glow = 5.f * UI * (0.5f + Pulse);
+				DrawRect(FLinearColor(1.f, 0.78f, 0.2f, 0.25f + 0.25f * Pulse), MenuX - Glow, Y - Glow, RowW + Glow * 2.f, RowH + Glow * 2.f);
+				DrawRect(FLinearColor(1.f, 0.78f, 0.2f, 0.95f), MenuX, Y, RowW, RowH);
+				DrawText(Rows[i], FLinearColor(0.08f, 0.06f, 0.02f), MenuX + 14.f * UI, Y + 5.f * UI, Font, 1.4f * UI);
+			}
+			else
+			{
+				DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.40f), MenuX, Y, RowW, RowH);
+				DrawText(Rows[i], FLinearColor(0.42f, 0.42f, 0.42f), MenuX + 14.f * UI, Y + 5.f * UI, Font, 1.4f * UI);
+			}
+		}
+
+		// The attacks under the lit entry, with the chosen one marked.
+		const TArray<FAttackDef>& All = PC->GetAttacks();
+		const float SubX = MenuX + RowW + 16.f * UI, SubW = 250.f * UI, SubH = 28.f * UI;
+		for (int32 i = 0; i < All.Num(); ++i)
+		{
+			const float Y = MenuY + i * (SubH + 4.f * UI);
+			const bool bChosen = i == PC->GetAttackIndex();
+			const bool bReach = !ARhythmCombatController::SpacingOn() || PC->GetDistance() <= All[i].Reach;
+			DrawRect(FLinearColor(0.f, 0.f, 0.f, bChosen ? 0.70f : 0.35f), SubX, Y, SubW, SubH);
+			if (bChosen)
+			{
+				DrawRect(FLinearColor(1.f, 0.78f, 0.2f), SubX, Y, 4.f * UI, SubH);
+			}
+			const FLinearColor Colour = !bChosen ? FLinearColor(0.5f, 0.5f, 0.5f)
+				: bReach ? FLinearColor::White : FLinearColor(1.f, 0.5f, 0.3f);
+			DrawText(FString::Printf(TEXT("%s%s"), *All[i].Name, bReach ? TEXT("") : TEXT("  (too far)")),
+				Colour, SubX + 14.f * UI, Y + 4.f * UI, Font, 1.1f * UI);
+		}
+		DrawText(TEXT("Space: use     Left / Right: choose"), FLinearColor(0.8f, 0.8f, 0.8f),
+			MenuX, MenuY + 3.f * (RowH + RowGap) + 2.f * UI, Font, 0.9f * UI);
+	}
+
+	// Warning over the enemy's head from the start of its turn until its first blow is settled.
+	if (CVarHeadWarning.GetValueOnGameThread() != 0 && PC->GetState() == ERhythmState::EnemyTurn && PC->GetNextHit() == 0)
+	{
+		FVector Head;
+		if (RhythmCombatStage::GetEnemyHead(Head))
+		{
+			const FVector Screen = Project(Head);
+			if (Screen.Z > 0.f)
+			{
+				const float Since = static_cast<float>(FPlatformTime::Seconds() - PC->GetEnemyTurnStart());
+				const float Pop = 1.f + 0.6f * FMath::Max(0.f, 1.f - Since / 0.25f); // lands big, settles
+				const float Beat = 0.75f + 0.25f * FMath::Sin(Since * 14.f);
+				// Kept below the top strip so it cannot hide behind the enemy's health bar.
+				const float MarkY = FMath::Max(178.f * UI, Screen.Y - 46.f * UI * Pop);
+				DrawCentredText(TEXT("!"), FLinearColor(1.f, 0.15f, 0.1f, Beat), Screen.X, MarkY, 4.f * UI * Pop);
+			}
+		}
+	}
 
 	// Win or lose screen.
-	if (!PC->IsBusy() && !PC->IsCalibrating() && (PC->IsEnemyDefeated() || PC->IsHeroDefeated()))
+	if (!PC->IsBusy() && !PC->IsCalibrating() && PC->IsFightOver())
 	{
-		const bool bWon = !PC->IsHeroDefeated();
+		const bool bFled = PC->DidEnemyFlee() || PC->DidHeroFlee();
+		const bool bWon = !PC->IsHeroDefeated() && !bFled;
 		const float PanelW = W * 0.6f, PanelH = 300.f * UI;
 		const float PanelX = CentreX - PanelW * 0.5f, PanelY = H * 0.5f - PanelH * 0.5f;
 		DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.92f), PanelX, PanelY, PanelW, PanelH);
-		DrawRect(bWon ? FLinearColor(0.3f, 0.9f, 0.3f) : FLinearColor(0.9f, 0.2f, 0.2f), PanelX, PanelY, PanelW, 6.f * UI);
+		const FLinearColor Accent = bWon ? FLinearColor(0.3f, 0.9f, 0.3f) : bFled ? FLinearColor(1.f, 0.85f, 0.2f) : FLinearColor(0.95f, 0.3f, 0.3f);
+		DrawRect(Accent, PanelX, PanelY, PanelW, 6.f * UI);
 
-		DrawCentredText(bWon ? TEXT("VICTORY") : TEXT("DEFEATED"),
-			bWon ? FLinearColor(0.3f, 0.9f, 0.3f) : FLinearColor(0.95f, 0.3f, 0.3f), CentreX, PanelY + 28.f * UI, 4.f * UI);
+		DrawCentredText(bWon ? TEXT("VICTORY") : PC->DidEnemyFlee() ? TEXT("ENEMY FLED") : PC->DidHeroFlee() ? TEXT("YOU FLED") : TEXT("DEFEATED"),
+			Accent, CentreX, PanelY + 28.f * UI, 4.f * UI);
 		DrawCentredText(
-			bWon ? FString::Printf(TEXT("%s beaten with %d of %d health left"), *PC->GetEnemyName(), PC->GetHeroHealth(), PC->GetHeroMaxHealth())
+			bWon ? FString::Printf(TEXT("%s beaten with %d of %d health left.  Experience %d, plus loot"),
+					*PC->GetEnemyName(), PC->GetHeroHealth(), PC->GetHeroMaxHealth(), PC->GetXP())
+				: bFled ? FString::Printf(TEXT("%s had %d of %d health left.  Experience %d, no loot"),
+					*PC->GetEnemyName(), PC->GetEnemyHealth(), PC->GetEnemyMaxHealth(), PC->GetXP())
 				: FString::Printf(TEXT("%s had %d of %d health left"), *PC->GetEnemyName(), PC->GetEnemyHealth(), PC->GetEnemyMaxHealth()),
 			FLinearColor::White, CentreX, PanelY + 112.f * UI, 1.5f * UI);
 		DrawCentredText(

@@ -36,6 +36,8 @@ struct FAttackDef
 	int32 Difficulty = 0;
 	int32 FullDamage = 0;    // damage for landing every press
 	float PartialPct = 0.f;  // share of FullDamage a failed combo can earn, spread evenly over the presses
+	int32 Reach = 6;         // furthest distance, in squares, the combo can be started from
+	int32 CloseAtPress = 0;  // landing this press moves the hero one square closer; 0 = the combo does not move
 
 	// Damage for a combo that ended after this many landed presses.
 	int32 DamageFor(int32 Landed) const
@@ -84,6 +86,18 @@ public:
 	// True while the tap-along timing test is running or its result is on screen.
 	bool IsCalibrating() const { return bCalibrating; }
 	static float InputOffsetMs();
+
+	// Spacing: the hero and the enemy stand 1 to 6 squares apart on a line.
+	static bool SpacingOn();
+	static constexpr int32 MaxDistance = 6;
+	int32 GetDistance() const { return Distance; }
+	int32 GetEnemyReach() const;
+	bool DidEnemyFlee() const { return bEnemyFled; }
+	bool DidHeroFlee() const { return bHeroFled; }
+	bool CanHeroFlee() const { return bFleeOffered; }
+	bool IsFightOver() const { return IsEnemyDefeated() || IsHeroDefeated() || bEnemyFled || bHeroFled; }
+	int32 GetXP() const { return XPEarned; }
+	int32 GetTurns() const { return Turns; }
 	const TArray<FLiveNote>& GetLiveNotes() const { return Live; }
 	const TArray<FNoteResult>& GetResults() const { return Results; }
 	int32 GetNextNote() const { return NextNote; }
@@ -97,6 +111,9 @@ public:
 	int32 GetFullCombos() const { return FullCombos; }
 	const FString& GetStatusText() const { return StatusText; }
 	FString GetEnemyName() const;
+	EEnemyMode GetEnemyMode() const { return EnemyMode; }
+	const TArray<FAttackDef>& GetAttacks() const { return Attacks; }
+	int32 GetAttackIndex() const { return AttackIndex; }
 	bool IsEnemyDefeated() const { return EnemyHealth <= 0; }
 	bool IsHeroDefeated() const { return HeroHealth <= 0; }
 	bool IsBusy() const { return State == ERhythmState::Playing || State == ERhythmState::EnemyTurn; }
@@ -138,6 +155,10 @@ private:
 	void OnDefend(bool bParry);
 	void ResolveHit(EDefenceOutcome Outcome, const FString& Detail);
 	void FinishEnemyTurn();
+	void OnMove(int32 Direction);
+	void EnemyAct();
+	void AwardXP(bool bKilled);
+	void LogFightOver(const TCHAR* Outcome);
 	void StartCalibration();
 	void FinishCalibration();
 
@@ -179,4 +200,11 @@ private:
 	// Tap-along timing test: a plain run of presses on a steady beat, used to measure the player's delay.
 	FAttackDef CalibAttack;
 	bool bCalibrating = false;
+
+	int32 Distance = 3;
+	int32 Turns = 0;
+	int32 XPEarned = 0;
+	bool bEnemyFled = false;
+	bool bHeroFled = false;
+	bool bFleeOffered = false; // the hero has backed off to the limit and may flee with one more step
 };

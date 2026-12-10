@@ -6,6 +6,7 @@
 #include "InputCoreTypes.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/ConfigCacheIni.h"
+#include "RhythmCombatStage.h"
 #include "Sound/SoundBase.h"
 
 // Test values from the GDD "Stats, Damage and Balance" page. Change them live from the console.
@@ -82,6 +83,12 @@ static TAutoConsoleVariable<int32> CVarKeyboardLabels(
 static TAutoConsoleVariable<float> CVarLateGraceMs(
 	TEXT("combat.LateGraceMs"), 250.f,
 	TEXT("After an enemy hit is taken, a defence press this soon afterwards is ignored instead of being judged as an early press on the next hit."));
+static TAutoConsoleVariable<int32> CVarSpacing(
+	TEXT("combat.Spacing"), 1,
+	TEXT("1 = distance is in play: moving, reach, fleeing. 0 = the fight ignores distance."));
+static TAutoConsoleVariable<int32> CVarStartDistance(
+	TEXT("combat.StartDistance"), 3,
+	TEXT("Squares between the hero and the enemy when a fight starts (1 to 6)."));
 static TAutoConsoleVariable<int32> CVarShowPool(
 	TEXT("combat.ShowPool"), 0,
 	TEXT("1 = show the enemy's hidden interrupt pool, for debugging."));
@@ -94,21 +101,29 @@ namespace
 		int32 Health;
 		int32 PoolMax;
 		bool bAttacks;
+		int32 Reach;         // furthest distance its attacks can hit from
+		float RetreatChance; // chance each turn that it backs away instead of acting
+		int32 RetreatStep;   // squares it covers when it backs away
+		float FleeChance;    // chance it flees once its own retreat reaches the distance limit
+		int32 BaseXP;
 	};
 
-	// Test values from the GDD "Stats, Damage and Balance" and "Enemy Design" pages.
+	// Test values from the GDD "Stats, Damage and Balance", "Enemy Design" and "Spacing and Range" pages.
 	FEnemyDef GetEnemyDef(EEnemyMode Mode)
 	{
 		switch (Mode)
 		{
-		case EEnemyMode::Grunt: return { TEXT("Grunt"), 150, 1, true };
-		case EEnemyMode::Trickster: return { TEXT("Trickster"), 90, 3, true };
-		case EEnemyMode::Brute: return { TEXT("Brute"), 220, 3, true };
-		case EEnemyMode::AlwaysAlter: return { TEXT("Practice: alters every combo, never attacks"), 150, 0, false };
-		default: return { TEXT("Dummy: never alters, never attacks"), 150, 0, false };
+		case EEnemyMode::Grunt: return { TEXT("Grunt"), 150, 1, true, 2, 0.f, 1, 0.f, 20 };
+		case EEnemyMode::Trickster: return { TEXT("Trickster"), 90, 3, true, 5, 0.3f, 2, 0.7f, 30 };
+		case EEnemyMode::Brute: return { TEXT("Brute"), 220, 3, true, 1, 0.f, 1, 0.f, 50 };
+		case EEnemyMode::AlwaysAlter: return { TEXT("Practice: alters every combo, never attacks"), 150, 0, false, 6, 0.f, 1, 0.f, 0 };
+		default: return { TEXT("Dummy: never alters, never attacks"), 150, 0, false, 6, 0.f, 1, 0.f, 0 };
 		}
 	}
 }
+
+bool ARhythmCombatController::SpacingOn() { return CVarSpacing.GetValueOnGameThread() != 0; }
+int32 ARhythmCombatController::GetEnemyReach() const { return GetEnemyDef(EnemyMode).Reach; }
 
 bool ARhythmCombatController::KeyboardLabels() { return CVarKeyboardLabels.GetValueOnGameThread() != 0; }
 bool ARhythmCombatController::ShowPool() { return CVarShowPool.GetValueOnGameThread() != 0; }
@@ -135,6 +150,7 @@ ARhythmCombatController::ARhythmCombatController()
 	Quick.Difficulty = 5;
 	Quick.FullDamage = 28;
 	Quick.PartialPct = 10.f;
+	Quick.Reach = 2;
 	Quick.Notes = { { X, 0.f }, { X, 1.f }, { A, 2.f } };
 	Attacks.Add(Quick);
 
@@ -145,6 +161,8 @@ ARhythmCombatController::ARhythmCombatController()
 	Broken.Difficulty = 10;
 	Broken.FullDamage = 54;
 	Broken.PartialPct = 45.f;
+	Broken.Reach = 3;
+	Broken.CloseAtPress = 3; // a lunge: landing the third press carries the hero one square in
 	Broken.Notes = { { X, 0.f }, { Y, 1.f }, { X, 3.f }, { B, 4.f }, { RT, 5.f } };
 	Attacks.Add(Broken);
 
@@ -155,6 +173,7 @@ ARhythmCombatController::ARhythmCombatController()
 	Storm.Difficulty = 15;
 	Storm.FullDamage = 72;
 	Storm.PartialPct = 55.f;
+	Storm.Reach = 1;
 	Storm.Notes = { { A, 0.f }, { A, 1.f }, { X, 2.f }, { Y, 4.f }, { B, 5.f }, { LT, 6.f }, { RT, 7.f } };
 	Attacks.Add(Storm);
 
@@ -239,6 +258,12 @@ void ARhythmCombatController::SetupInputComponent()
 	BindKeyPress(EKeys::G, [this]() { CycleEnemy(); });
 	BindKeyPress(EKeys::Gamepad_LeftShoulder, [this]() { CycleEnemy(); });
 
+	// Moving: up steps toward the enemy, down steps away.
+	BindKeyPress(EKeys::Up, [this]() { OnMove(-1); });
+	BindKeyPress(EKeys::Down, [this]() { OnMove(1); });
+	BindKeyPress(EKeys::Gamepad_DPad_Up, [this]() { OnMove(-1); });
+	BindKeyPress(EKeys::Gamepad_DPad_Down, [this]() { OnMove(1); });
+
 	BindKeyPress(EKeys::C, [this]() { StartCalibration(); });
 	BindKeyPress(EKeys::Gamepad_RightThumbstick, [this]() { StartCalibration(); });
 }
@@ -288,6 +313,10 @@ void ARhythmCombatController::ResetEnemy()
 	RefillTimer = 0;
 	CombosUsed = 0;
 	FullCombos = 0;
+	Distance = FMath::Clamp(CVarStartDistance.GetValueOnGameThread(), 1, MaxDistance);
+	Turns = 0;
+	XPEarned = 0;
+	bEnemyFled = bHeroFled = bFleeOffered = false;
 }
 
 void ARhythmCombatController::CycleAttack(int32 Direction)
@@ -333,9 +362,9 @@ void ARhythmCombatController::OnStart()
 		StatusText = TEXT("Press Start or Space to attack");
 		return;
 	}
-	if (IsEnemyDefeated() || IsHeroDefeated())
+	if (IsFightOver())
 	{
-		// Leave the win or lose screen and set up a fresh fight; the next Start attacks.
+		// Leave the end-of-fight screen and set up a fresh fight; the next Start attacks.
 		ResetEnemy();
 		Live.Reset();
 		Results.Reset();
@@ -344,7 +373,127 @@ void ARhythmCombatController::OnStart()
 		UE_LOG(LogTemp, Display, TEXT("RhythmCombat: fight restarted against '%s'"), *GetEnemyName());
 		return;
 	}
+	if (SpacingOn() && Distance > GetAttack().Reach)
+	{
+		StatusText = FString::Printf(TEXT("Out of reach: %s needs distance %d or less, you are at %d. Up arrow steps closer"),
+			*GetAttack().Name, GetAttack().Reach, Distance);
+		return;
+	}
+	bFleeOffered = false;
 	StartCombo();
+}
+
+void ARhythmCombatController::OnMove(int32 Direction)
+{
+	if (IsBusy() || bCalibrating || IsFightOver() || !SpacingOn())
+	{
+		return;
+	}
+	Live.Reset();
+	Results.Reset();
+	DefenceText.Reset();
+	State = ERhythmState::Result;
+
+	if (Direction > 0 && Distance >= MaxDistance)
+	{
+		// Already at the limit: one more step away is the decision to flee.
+		bHeroFled = true;
+		AwardXP(false);
+		StatusText = TEXT("You fled");
+		LogFightOver(TEXT("HERO FLED"));
+		return;
+	}
+	if (Direction < 0 && Distance <= 1)
+	{
+		StatusText = TEXT("Already next to the enemy");
+		return;
+	}
+
+	Distance += Direction > 0 ? 1 : -1;
+	++Turns;
+	bFleeOffered = false;
+	UE_LOG(LogTemp, Display, TEXT("RhythmCombat: hero steps %s, distance now %d"), Direction > 0 ? TEXT("back") : TEXT("closer"), Distance);
+
+	if (Direction > 0 && Distance >= MaxDistance)
+	{
+		// The side moving away decides whether to flee, so the enemy does not act until the hero has chosen.
+		bFleeOffered = true;
+		StatusText = TEXT("Distance 6. Down arrow again: flee the fight. Up arrow: step back in");
+		return;
+	}
+	StatusText = FString::Printf(TEXT("You step %s. Distance %d"), Direction > 0 ? TEXT("back") : TEXT("closer"), Distance);
+	EnemyAct();
+}
+
+void ARhythmCombatController::EnemyAct()
+{
+	const FEnemyDef Def = GetEnemyDef(EnemyMode);
+	if (!Def.bAttacks)
+	{
+		return;
+	}
+	if (!SpacingOn())
+	{
+		BeginEnemyTurn();
+		return;
+	}
+
+	// An enemy that likes to run backs away some turns instead of acting.
+	if (Def.RetreatChance > 0.f && Distance < MaxDistance && FMath::FRand() < Def.RetreatChance)
+	{
+		// A runner covers more ground than a chaser's single step, or it could never get away.
+		Distance = FMath::Min(MaxDistance, Distance + FMath::Max(1, Def.RetreatStep));
+		UE_LOG(LogTemp, Display, TEXT("RhythmCombat: enemy '%s' backs away, distance now %d"), Def.Name, Distance);
+		if (Distance >= MaxDistance)
+		{
+			// It was the one moving away, so the choice to flee is its own.
+			if (FMath::FRand() < Def.FleeChance)
+			{
+				bEnemyFled = true;
+				AwardXP(false);
+				DefenceText = FString::Printf(TEXT("%s reaches 6 squares and flees"), Def.Name);
+				LogFightOver(TEXT("ENEMY FLED"));
+				return;
+			}
+			DefenceText = FString::Printf(TEXT("%s backs away to 6 squares but stays in the fight"), Def.Name);
+			return;
+		}
+		DefenceText = FString::Printf(TEXT("%s backs away. Distance %d"), Def.Name, Distance);
+		return;
+	}
+
+	// Out of reach: it spends the turn closing in.
+	if (Distance > Def.Reach)
+	{
+		--Distance;
+		DefenceText = FString::Printf(TEXT("%s closes in. Distance %d"), Def.Name, Distance);
+		UE_LOG(LogTemp, Display, TEXT("RhythmCombat: enemy '%s' closes in, distance now %d"), Def.Name, Distance);
+		return;
+	}
+
+	BeginEnemyTurn();
+}
+
+void ARhythmCombatController::AwardXP(bool bKilled)
+{
+	// A kill pays in full. If either side flees, experience depends on the enemy's difficulty, how much
+	// of its health was removed and how long the fight went on (full length credit at 10 turns).
+	const int32 Base = GetEnemyDef(EnemyMode).BaseXP;
+	if (bKilled)
+	{
+		XPEarned = Base;
+		return;
+	}
+	const float DamageShare = static_cast<float>(EnemyMaxHealth - EnemyHealth) / FMath::Max(1, EnemyMaxHealth);
+	const float LengthShare = 0.5f + 0.05f * FMath::Min(Turns, 10);
+	XPEarned = FMath::RoundToInt(Base * DamageShare * LengthShare);
+}
+
+void ARhythmCombatController::LogFightOver(const TCHAR* Outcome)
+{
+	UE_LOG(LogTemp, Display, TEXT("RhythmCombat: fight over vs '%s': %s, %d combos (%d full), hero %d/%d, parried %d, dodged %d, taken %d, meter %d, turns %d, distance %d, enemy %d/%d, xp %d"),
+		*GetEnemyName(), Outcome, CombosUsed, FullCombos, HeroHealth, HeroMaxHealth, Parries, Dodges, HitsTaken, Meter,
+		Turns, Distance, EnemyHealth, EnemyMaxHealth, XPEarned);
 }
 
 void ARhythmCombatController::StartCombo()
@@ -542,6 +691,13 @@ void ARhythmCombatController::OnComboButton(EComboButton Button)
 	const int32 Before = ComboDamage;
 	ComboDamage = GetAttack().DamageFor(NextNote);
 
+	// A combo that closes ground does so the moment the right press lands, even if a later press fails.
+	if (SpacingOn() && GetAttack().CloseAtPress == NextNote && Distance > 1)
+	{
+		--Distance;
+		UE_LOG(LogTemp, Display, TEXT("RhythmCombat: combo closes ground at press %d, distance now %d"), NextNote, Distance);
+	}
+
 	if (NextNote >= Live.Num())
 	{
 		Meter = FMath::Min(MeterMax, Meter + CVarMeterFullCombo.GetValueOnGameThread());
@@ -552,6 +708,7 @@ void ARhythmCombatController::OnComboButton(EComboButton Button)
 void ARhythmCombatController::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	RhythmCombatStage::Update(*this, DeltaSeconds);
 
 	// Freeze: when a button swap is revealed, the whole combo stops briefly so the player can adjust.
 	if (State == ERhythmState::Playing)
@@ -919,11 +1076,27 @@ void ARhythmCombatController::FinishEnemyTurn()
 		DefenceText += FString::Printf(TEXT(". Counterattack did %d damage"), Counter);
 	}
 
+	// A dodge gives ground: one square back for the attack, however many of its hits were dodged.
+	// A parry holds the hero where they stand.
+	bool bDodged = false;
+	for (const FEnemyHit& Hit : EnemyHits)
+	{
+		bDodged |= Hit.Outcome == EDefenceOutcome::Dodged;
+	}
+	if (bDodged && SpacingOn() && Distance < MaxDistance && !IsHeroDefeated())
+	{
+		++Distance;
+		DefenceText += FString::Printf(TEXT(". You fall back to distance %d"), Distance);
+		UE_LOG(LogTemp, Display, TEXT("RhythmCombat: dodge moves the hero back, distance now %d"), Distance);
+	}
+
 	if (IsHeroDefeated() || IsEnemyDefeated())
 	{
-		UE_LOG(LogTemp, Display, TEXT("RhythmCombat: fight over vs '%s': %s, %d combos (%d full), hero %d/%d, parried %d, dodged %d, taken %d, meter %d"),
-			*GetEnemyName(), IsHeroDefeated() ? TEXT("LOST") : TEXT("WON"), CombosUsed, FullCombos,
-			HeroHealth, HeroMaxHealth, Parries, Dodges, HitsTaken, Meter);
+		if (IsEnemyDefeated() && !IsHeroDefeated())
+		{
+			AwardXP(true);
+		}
+		LogFightOver(IsHeroDefeated() ? TEXT("LOST") : TEXT("WON"));
 	}
 }
 
@@ -933,6 +1106,7 @@ void ARhythmCombatController::FinishCombo(bool bFull, const FString& Reason)
 	bFrozen = false;
 	EnemyHealth = FMath::Max(0, EnemyHealth - ComboDamage);
 	++CombosUsed;
+	++Turns;
 	if (bFull)
 	{
 		++FullCombos;
@@ -971,11 +1145,11 @@ void ARhythmCombatController::FinishCombo(bool bFull, const FString& Reason)
 	}
 	if (IsEnemyDefeated())
 	{
-		UE_LOG(LogTemp, Display, TEXT("RhythmCombat: fight over vs '%s': WON, %d combos (%d full), hero %d/%d, parried %d, dodged %d, taken %d, meter %d"),
-			*GetEnemyName(), CombosUsed, FullCombos, HeroHealth, HeroMaxHealth, Parries, Dodges, HitsTaken, Meter);
+		AwardXP(true);
+		LogFightOver(TEXT("WON"));
 	}
-	else if (GetEnemyDef(EnemyMode).bAttacks)
+	else
 	{
-		BeginEnemyTurn();
+		EnemyAct();
 	}
 }

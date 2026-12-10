@@ -13,3 +13,11 @@ Saved/
 *.VC.db
 *.opensdf
 *.sdf
+
+# Fab / Paragon stand-in assets: large, and not ours to redistribute in a public repository
+Content/Paragon*/
+
+# Progress videos are kept locally; screenshots are small enough to commit
+Progress/**/*.mp4
+Progress/**/*.mkv
+Progress/**/*.mov
