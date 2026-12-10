@@ -80,14 +80,17 @@ public:
 
 	// Read by the HUD.
 	ERhythmState GetState() const { return State; }
-	const FAttackDef& GetAttack() const { return Attacks[AttackIndex]; }
+	const FAttackDef& GetAttack() const { return bCalibrating ? CalibAttack : Attacks[AttackIndex]; }
+	// True while the tap-along timing test is running or its result is on screen.
+	bool IsCalibrating() const { return bCalibrating; }
+	static float InputOffsetMs();
 	const TArray<FLiveNote>& GetLiveNotes() const { return Live; }
 	const TArray<FNoteResult>& GetResults() const { return Results; }
 	int32 GetNextNote() const { return NextNote; }
 	double GetComboStartTime() const { return ComboStartTime; }
 	// Seconds since the combo started, not counting time spent frozen.
 	double GetComboElapsed() const;
-	bool IsFrozen() const { return bFrozen; }
+	bool IsComboFrozen() const { return bFrozen; }
 	int32 GetEnemyHealth() const { return EnemyHealth; }
 	int32 GetEnemyMaxHealth() const { return EnemyMaxHealth; }
 	int32 GetCombosUsed() const { return CombosUsed; }
@@ -135,6 +138,8 @@ private:
 	void OnDefend(bool bParry);
 	void ResolveHit(EDefenceOutcome Outcome, const FString& Detail);
 	void FinishEnemyTurn();
+	void StartCalibration();
+	void FinishCalibration();
 
 	ERhythmState State = ERhythmState::Idle;
 	EEnemyMode EnemyMode = EEnemyMode::Dummy;
@@ -170,4 +175,8 @@ private:
 	double FrozenElapsed = 0.0;
 	double FreezeEnd = 0.0;
 	TStrongObjectPtr<class USoundBase> ClickSound;
+
+	// Tap-along timing test: a plain run of presses on a steady beat, used to measure the player's delay.
+	FAttackDef CalibAttack;
+	bool bCalibrating = false;
 };

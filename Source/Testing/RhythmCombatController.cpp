@@ -5,6 +5,7 @@
 #include "HAL/PlatformTime.h"
 #include "InputCoreTypes.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/ConfigCacheIni.h"
 #include "Sound/SoundBase.h"
 
 // Test values from the GDD "Stats, Damage and Balance" page. Change them live from the console.
@@ -78,6 +79,9 @@ static TAutoConsoleVariable<int32> CVarCounterCap(
 static TAutoConsoleVariable<int32> CVarKeyboardLabels(
 	TEXT("combat.KeyboardLabels"), 1,
 	TEXT("1 = show keyboard letters (Q W E R D F) on the track. 0 = show gamepad labels."));
+static TAutoConsoleVariable<float> CVarLateGraceMs(
+	TEXT("combat.LateGraceMs"), 250.f,
+	TEXT("After an enemy hit is taken, a defence press this soon afterwards is ignored instead of being judged as an early press on the next hit."));
 static TAutoConsoleVariable<int32> CVarShowPool(
 	TEXT("combat.ShowPool"), 0,
 	TEXT("1 = show the enemy's hidden interrupt pool, for debugging."));
@@ -109,6 +113,7 @@ namespace
 bool ARhythmCombatController::KeyboardLabels() { return CVarKeyboardLabels.GetValueOnGameThread() != 0; }
 bool ARhythmCombatController::ShowPool() { return CVarShowPool.GetValueOnGameThread() != 0; }
 
+float ARhythmCombatController::InputOffsetMs() { return CVarInputOffsetMs.GetValueOnGameThread(); }
 float ARhythmCombatController::ParryWindowMs() { return FMath::Max(1.f, CVarParryWindowMs.GetValueOnGameThread()); }
 float ARhythmCombatController::DodgeWindowMs() { return FMath::Max(1.f, CVarDodgeWindowMs.GetValueOnGameThread()); }
 float ARhythmCombatController::EnemyTravelMs() { return FMath::Max(50.f, CVarEnemyTravelMs.GetValueOnGameThread()); }
@@ -152,6 +157,14 @@ ARhythmCombatController::ARhythmCombatController()
 	Storm.PartialPct = 55.f;
 	Storm.Notes = { { A, 0.f }, { A, 1.f }, { X, 2.f }, { Y, 4.f }, { B, 5.f }, { LT, 6.f }, { RT, 7.f } };
 	Attacks.Add(Storm);
+
+	// Timing test: 16 identical presses on a steady beat. The first 4 let the player find the beat.
+	CalibAttack.Name = TEXT("Timing test");
+	CalibAttack.BeatMs = 500.f;
+	for (int32 i = 0; i < 16; ++i)
+	{
+		CalibAttack.Notes.Add({ X, static_cast<float>(i) });
+	}
 }
 
 void ARhythmCombatController::BeginPlay()
@@ -162,6 +175,13 @@ void ARhythmCombatController::BeginPlay()
 	// Live Coding keeps a console variable's old default until the editor restarts, so push the new one.
 	// A value typed in the console still wins over this.
 	CVarRevealMs.AsVariable()->Set(650.f, ECVF_SetByCode);
+	// A delay measured by an earlier timing test replaces the default guess.
+	float SavedOffset = 0.f;
+	if (GConfig && GConfig->GetFloat(TEXT("RhythmCombat"), TEXT("InputOffsetMs"), SavedOffset, GGameUserSettingsIni))
+	{
+		CVarInputOffsetMs.AsVariable()->Set(SavedOffset, ECVF_SetByCode);
+		UE_LOG(LogTemp, Display, TEXT("RhythmCombat: using saved timing allowance of %.0f ms"), SavedOffset);
+	}
 	ClickSound.Reset(LoadObject<USoundBase>(nullptr, TEXT("/Engine/VREditor/Sounds/VR_click1.VR_click1")));
 	if (!ClickSound.IsValid())
 	{
@@ -218,6 +238,9 @@ void ARhythmCombatController::SetupInputComponent()
 	BindKeyPress(EKeys::Tab, [this]() { CycleEnemy(); });
 	BindKeyPress(EKeys::G, [this]() { CycleEnemy(); });
 	BindKeyPress(EKeys::Gamepad_LeftShoulder, [this]() { CycleEnemy(); });
+
+	BindKeyPress(EKeys::C, [this]() { StartCalibration(); });
+	BindKeyPress(EKeys::Gamepad_RightThumbstick, [this]() { StartCalibration(); });
 }
 
 void ARhythmCombatController::BindKeyPress(FKey Key, TFunction<void()> Handler)
@@ -273,6 +296,7 @@ void ARhythmCombatController::CycleAttack(int32 Direction)
 	{
 		return;
 	}
+	bCalibrating = false;
 	AttackIndex = (AttackIndex + Direction + Attacks.Num()) % Attacks.Num();
 	Live.Reset();
 	Results.Reset();
@@ -285,6 +309,7 @@ void ARhythmCombatController::CycleEnemy()
 	{
 		return;
 	}
+	bCalibrating = false;
 	EnemyMode = static_cast<EEnemyMode>((static_cast<int32>(EnemyMode) + 1) % static_cast<int32>(EEnemyMode::Count));
 	ResetEnemy();
 	Live.Reset();
@@ -297,6 +322,15 @@ void ARhythmCombatController::OnStart()
 {
 	if (IsBusy())
 	{
+		return;
+	}
+	if (bCalibrating)
+	{
+		// Leave the timing test's result; the next Start attacks.
+		bCalibrating = false;
+		Live.Reset();
+		Results.Reset();
+		StatusText = TEXT("Press Start or Space to attack");
 		return;
 	}
 	if (IsEnemyDefeated() || IsHeroDefeated())
@@ -334,9 +368,10 @@ void ARhythmCombatController::StartCombo()
 	}
 	else if (EnemyMode == EEnemyMode::Brute)
 	{
-		// Burns the whole pool at once; charges the combo's length does not allow are wasted.
+		// Spends as much as the combo's length allows and keeps the rest. Once empty it stays empty for
+		// three turns, then the whole pool returns. (Burning the whole pool is reserved for a special enemy.)
 		Alterations = FMath::Min(InterruptPool, Cap);
-		InterruptPool = 0;
+		InterruptPool -= Alterations;
 	}
 	else if (EnemyMode == EEnemyMode::AlwaysAlter)
 	{
@@ -448,7 +483,38 @@ void ARhythmCombatController::BuildLiveNotes(int32 Alterations)
 void ARhythmCombatController::OnComboButton(EComboButton Button)
 {
 	// A press during a freeze is judged like any other, so a panic press ends the combo as too early.
-	if (State != ERhythmState::Playing || !Live.IsValidIndex(NextNote))
+	if (State != ERhythmState::Playing)
+	{
+		return;
+	}
+
+	if (bCalibrating)
+	{
+		// Any button counts. Each tap is matched to the nearest beat and its raw error kept, with no
+		// allowance taken off, because the allowance is what is being measured.
+		const double Elapsed = GetComboElapsed();
+		int32 Best = INDEX_NONE;
+		double BestAbs = 0.25; // a tap further than this from every beat is ignored
+		for (int32 i = 0; i < Live.Num(); ++i)
+		{
+			const double Abs = FMath::Abs(Elapsed - Live[i].Offset);
+			if (Abs < BestAbs && !Results[i].bJudged)
+			{
+				BestAbs = Abs;
+				Best = i;
+			}
+		}
+		if (Best != INDEX_NONE)
+		{
+			Results[Best].ErrorMs = static_cast<float>((Elapsed - Live[Best].Offset) * 1000.0);
+			Results[Best].bJudged = true;
+			Results[Best].bHit = true;
+			NextNote = FMath::Max(NextNote, Best + 1);
+		}
+		return;
+	}
+
+	if (!Live.IsValidIndex(NextNote))
 	{
 		return;
 	}
@@ -542,7 +608,20 @@ void ARhythmCombatController::Tick(float DeltaSeconds)
 		}
 	}
 
-	if (State == ERhythmState::Playing && Live.IsValidIndex(NextNote))
+	if (State == ERhythmState::Playing && bCalibrating)
+	{
+		// Nothing is missed in the timing test: beats the player skipped just scroll past.
+		const double Elapsed = GetComboElapsed();
+		while (Live.IsValidIndex(NextNote) && Elapsed - Live[NextNote].Offset > 0.25)
+		{
+			++NextNote;
+		}
+		if (Live.Num() == 0 || Elapsed > Live.Last().Offset + 0.4)
+		{
+			FinishCalibration();
+		}
+	}
+	else if (State == ERhythmState::Playing && Live.IsValidIndex(NextNote))
 	{
 		const double LateBy = (GetComboElapsed() - Live[NextNote].Offset) * 1000.0 - CVarInputOffsetMs.GetValueOnGameThread();
 		if (LateBy > GetPressWindowMs(NextNote))
@@ -583,27 +662,169 @@ void ARhythmCombatController::BeginEnemyTurn()
 		EnemyHits.Add(Hit);
 	};
 
+	// Each enemy has three attacks and picks one at random every turn, repeats allowed. Within an enemy
+	// every attack does the same total damage, so the choice changes the timing to read, not the threat.
 	// Wind-up lengths vary so they cannot be counted.
+	const int32 Pick = FMath::RandRange(0, 2);
+	const TCHAR* AttackName = TEXT("");
 	if (EnemyMode == EEnemyMode::Trickster)
 	{
-		// Two quick jabs, a pause, then a third: 3, 3, 2.
 		const double First = 1.0 + FMath::FRandRange(0.5, 1.5);
-		AddHit(First, 400.0, 3);
-		AddHit(First + 0.4, 400.0, 3);
-		AddHit(First + 0.4 + FMath::FRandRange(0.8, 1.3), 400.0, 2);
+		if (Pick == 0)
+		{
+			// Two quick jabs, a pause, then a third: 3, 3, 2.
+			AttackName = TEXT("Flurry");
+			AddHit(First, 400.0, 3);
+			AddHit(First + 0.4, 400.0, 3);
+			AddHit(First + 0.4 + FMath::FRandRange(0.8, 1.3), 400.0, 2);
+		}
+		else if (Pick == 1)
+		{
+			// One jab, a pause, then two quick ones: 2, 3, 3.
+			AttackName = TEXT("Stutter");
+			const double Second = First + FMath::FRandRange(0.8, 1.3);
+			AddHit(First, 400.0, 2);
+			AddHit(Second, 400.0, 3);
+			AddHit(Second + 0.4, 400.0, 3);
+		}
+		else
+		{
+			// Four even jabs; the gap is the same within the attack but differs from one use to the next.
+			AttackName = TEXT("Fan");
+			const double Gap = FMath::FRandRange(0.45, 0.7);
+			for (int32 i = 0; i < 4; ++i)
+			{
+				AddHit(First + Gap * i, 400.0, 2);
+			}
+		}
 	}
 	else if (EnemyMode == EEnemyMode::Brute)
 	{
-		// A slow overhead, then a fast follow-up: 7, 8.
 		const double First = 1.0 + FMath::FRandRange(1.0, 2.0);
-		AddHit(First, 900.0, 7);
-		AddHit(EnemyHits[0].HitOffset + FMath::FRandRange(0.05, 0.25), 300.0, 8);
+		if (Pick == 0)
+		{
+			// A slow overhead, then a fast follow-up: 7, 8.
+			AttackName = TEXT("Overhead");
+			AddHit(First, 900.0, 7);
+			AddHit(EnemyHits[0].HitOffset + FMath::FRandRange(0.05, 0.25), 300.0, 8);
+		}
+		else if (Pick == 1)
+		{
+			// One very slow, very heavy hit: 15.
+			AttackName = TEXT("Slam");
+			AddHit(First, 1200.0, 15);
+		}
+		else
+		{
+			// A fast hit first, then a slow one: 8, 7.
+			AttackName = TEXT("Rush");
+			AddHit(First, 300.0, 8);
+			AddHit(EnemyHits[0].HitOffset + FMath::FRandRange(0.0, 0.2), 900.0, 7);
+		}
 	}
 	else
 	{
-		// Grunt: one heavy swing after a long wind-up.
-		AddHit(1.0 + FMath::FRandRange(1.0, 2.2), 500.0, 12);
+		const double First = 1.0 + FMath::FRandRange(1.0, 2.2);
+		if (Pick == 0)
+		{
+			// One heavy swing after a long wind-up: 12.
+			AttackName = TEXT("Heavy Swing");
+			AddHit(First, 500.0, 12);
+		}
+		else if (Pick == 1)
+		{
+			// Two medium hits 0.7 seconds apart: 6, 6.
+			AttackName = TEXT("Double Chop");
+			AddHit(First, 500.0, 6);
+			AddHit(First + 0.7, 500.0, 6);
+		}
+		else
+		{
+			// A longer wind-up, then one fast hit: 12.
+			AttackName = TEXT("Lunge");
+			AddHit(First + FMath::FRandRange(0.3, 0.8), 300.0, 12);
+		}
 	}
+
+	DefenceText = FString::Printf(TEXT("%s: %s"), GetEnemyDef(EnemyMode).Name, AttackName);
+	UE_LOG(LogTemp, Display, TEXT("RhythmCombat: enemy attack '%s' by '%s', %d hit(s)"), AttackName, *GetEnemyName(), EnemyHits.Num());
+}
+
+void ARhythmCombatController::StartCalibration()
+{
+	if (IsBusy())
+	{
+		return;
+	}
+	bCalibrating = true;
+	BuildLiveNotes(0);
+	LastClickBeat = MIN_int32;
+	bFrozen = false;
+	State = ERhythmState::Playing;
+	ComboStartTime = FPlatformTime::Seconds();
+	NextNote = 0;
+	ComboDamage = 0;
+	Results.Reset();
+	Results.SetNum(Live.Num());
+	EnemyHits.Reset();
+	DefenceText.Reset();
+	StatusText = TEXT("Timing test: tap any combo key on every beat");
+	UE_LOG(LogTemp, Display, TEXT("RhythmCombat: timing test started"));
+}
+
+void ARhythmCombatController::FinishCalibration()
+{
+	State = ERhythmState::Result;
+	bFrozen = false;
+
+	// The first 4 beats are warm-up. From the rest, drop taps far from the median, then average.
+	TArray<float> Errors;
+	for (int32 i = 4; i < Results.Num(); ++i)
+	{
+		if (Results[i].bJudged)
+		{
+			Errors.Add(Results[i].ErrorMs);
+		}
+	}
+	const float Old = CVarInputOffsetMs.GetValueOnGameThread();
+	if (Errors.Num() < 6)
+	{
+		StatusText = FString::Printf(TEXT("Timing test: only %d of 12 counted taps. Allowance left at %d ms. Press C to try again"),
+			Errors.Num(), FMath::RoundToInt(Old));
+		UE_LOG(LogTemp, Display, TEXT("RhythmCombat: timing test abandoned, %d counted taps"), Errors.Num());
+		return;
+	}
+
+	Errors.Sort();
+	const float Median = Errors[Errors.Num() / 2];
+	float Sum = 0.f, MinKept = 0.f, MaxKept = 0.f;
+	int32 Kept = 0;
+	for (float E : Errors)
+	{
+		if (FMath::Abs(E - Median) <= 80.f)
+		{
+			MinKept = Kept == 0 ? E : FMath::Min(MinKept, E);
+			MaxKept = Kept == 0 ? E : FMath::Max(MaxKept, E);
+			Sum += E;
+			++Kept;
+		}
+	}
+	const float Mean = Sum / FMath::Max(1, Kept);
+	const float NewOffset = FMath::Clamp(static_cast<float>(FMath::RoundToInt(Mean)), -50.f, 150.f);
+
+	// Set at console priority so it also replaces a value typed into the console earlier.
+	CVarInputOffsetMs.AsVariable()->Set(NewOffset, ECVF_SetByConsole);
+	if (GConfig)
+	{
+		GConfig->SetFloat(TEXT("RhythmCombat"), TEXT("InputOffsetMs"), NewOffset, GGameUserSettingsIni);
+		GConfig->Flush(false, GGameUserSettingsIni);
+	}
+
+	StatusText = FString::Printf(TEXT("Timing test: your taps land %+d ms from the beat (%d taps, from %+d to %+d). Allowance set to %d ms, was %d"),
+		FMath::RoundToInt(Mean), Kept, FMath::RoundToInt(MinKept), FMath::RoundToInt(MaxKept),
+		FMath::RoundToInt(NewOffset), FMath::RoundToInt(Old));
+	UE_LOG(LogTemp, Display, TEXT("RhythmCombat: timing test result: mean %+.0f ms over %d taps (range %+.0f to %+.0f, %d dropped), allowance %.0f -> %.0f ms"),
+		Mean, Kept, MinKept, MaxKept, Errors.Num() - Kept, Old, NewOffset);
 }
 
 void ARhythmCombatController::OnDefend(bool bParry)
@@ -625,6 +846,21 @@ void ARhythmCombatController::OnDefend(bool bParry)
 	const TCHAR* Verb = bParry ? TEXT("Parry") : TEXT("Dodge");
 	const int32 Ms = FMath::RoundToInt(FMath::Abs(ErrorMs));
 
+	// A press that is too early for this hit, made just after the previous hit was taken, was aimed at
+	// that previous hit. It has already cost one hit, so it is ignored instead of costing this one too.
+	if (ErrorMs < -Window && NextHit > 0 && EnemyHits[NextHit - 1].Outcome == EDefenceOutcome::Taken)
+	{
+		const float SincePrevMs = static_cast<float>((FPlatformTime::Seconds() - (EnemyTurnStart + EnemyHits[NextHit - 1].HitOffset)) * 1000.0) - CVarInputOffsetMs.GetValueOnGameThread();
+		const bool bSoonAfter = SincePrevMs < DodgeWindowMs() + FMath::Max(0.f, CVarLateGraceMs.GetValueOnGameThread());
+		const bool bCloserToPrev = FMath::Abs(SincePrevMs) < FMath::Abs(ErrorMs);
+		if (bSoonAfter || bCloserToPrev)
+		{
+			UE_LOG(LogTemp, Display, TEXT("RhythmCombat: defence press ignored, %d ms after the hit already taken and %d ms before hit %d"),
+				FMath::RoundToInt(SincePrevMs), Ms, NextHit + 1);
+			return;
+		}
+	}
+
 	if (FMath::Abs(ErrorMs) <= Window)
 	{
 		ResolveHit(bParry ? EDefenceOutcome::Parried : EDefenceOutcome::Dodged,
@@ -645,7 +881,7 @@ void ARhythmCombatController::ResolveHit(EDefenceOutcome Outcome, const FString&
 	{
 		HeroHealth = FMath::Max(0, HeroHealth - Hit.Damage);
 		++HitsTaken;
-		DefenceText = FString::Printf(TEXT("%s  -  took %d damage"), *Detail, Hit.Damage);
+		DefenceText = FString::Printf(TEXT("%s. You took %d damage"), *Detail, Hit.Damage);
 	}
 	else
 	{
@@ -680,7 +916,7 @@ void ARhythmCombatController::FinishEnemyTurn()
 			Counter = FMath::Min(Counter, Cap);
 		}
 		EnemyHealth = FMath::Max(0, EnemyHealth - Counter);
-		DefenceText += FString::Printf(TEXT("  -  Counterattack for %d"), Counter);
+		DefenceText += FString::Printf(TEXT(". Counterattack did %d damage"), Counter);
 	}
 
 	if (IsHeroDefeated() || IsEnemyDefeated())
@@ -719,7 +955,7 @@ void ARhythmCombatController::FinishCombo(bool bFull, const FString& Reason)
 		}
 	}
 
-	StatusText = FString::Printf(TEXT("%s  -  %d damage"), *Reason, ComboDamage);
+	StatusText = FString::Printf(TEXT("%s. Combo did %d damage"), *Reason, ComboDamage);
 	{
 		// Timing of every judged press, so a playtest can be read back from the log.
 		FString Presses;

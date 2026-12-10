@@ -108,7 +108,7 @@ void ARhythmCombatHUD::DrawHUD()
 	if (PC->GetState() == ERhythmState::Playing)
 	{
 		const double Elapsed = PC->GetComboElapsed();
-		if (PC->IsFrozen())
+		if (PC->IsComboFrozen())
 		{
 			// Brighten the track while the combo is frozen so the stop reads as deliberate.
 			DrawRect(FLinearColor(1.f, 0.85f, 0.2f, 0.12f), W * 0.05f, TrackY - TrackH * 0.5f, TrackEndX - W * 0.05f, TrackH);
@@ -222,6 +222,15 @@ void ARhythmCombatHUD::DrawHUD()
 				const int32 Ms = FMath::RoundToInt(Results[i].ErrorMs);
 				Detail = FString::Printf(TEXT("%s %s%d ms%s"), Results[i].bHit ? TEXT("Hit") : TEXT("Miss"),
 					Ms > 0 ? TEXT("+") : TEXT(""), Ms, Live[i].bAltered ? TEXT(" (altered)") : TEXT(""));
+				if (PC->IsCalibrating())
+				{
+					// Sixteen results share the row, so show the number only. Warm-up taps are greyed.
+					Detail = FString::Printf(TEXT("%+d"), Ms);
+					if (i < 4)
+					{
+						Colour = FLinearColor(0.5f, 0.5f, 0.5f);
+					}
+				}
 			}
 			DrawCentredText(ButtonLabel(Button), Colour, X, RowY, 2.f * UI);
 			DrawCentredText(Detail, Colour, X, RowY + 40.f * UI, 1.1f * UI);
@@ -230,25 +239,36 @@ void ARhythmCombatHUD::DrawHUD()
 
 	// Message and prompts.
 	DrawCentredText(PC->GetStatusText(), FLinearColor::White, CentreX, TrackY - TrackH * 0.5f - 70.f * UI, 1.8f * UI);
-	DrawCentredText(
-		FString::Printf(TEXT("Attack: %s   (%d presses, %d ms a beat)   Full combo: %d damage   One short: %d"),
-			*Attack.Name, Attack.Notes.Num(), FMath::RoundToInt(Attack.BeatMs),
-			Attack.FullDamage, Attack.DamageFor(Attack.Notes.Num() - 1)),
-		FLinearColor(0.85f, 0.85f, 0.85f), CentreX, H - 130.f * UI, 1.3f * UI);
+	if (PC->IsCalibrating())
+	{
+		DrawCentredText(TEXT("Timing test: tap any combo key as each marker reaches the line. The first 4 taps are warm-up and are not counted."),
+			FLinearColor(0.85f, 0.85f, 0.85f), CentreX, H - 130.f * UI, 1.2f * UI);
+	}
+	else
+	{
+		DrawCentredText(
+			FString::Printf(TEXT("Attack: %s   (%d presses, %d ms a beat)   Full combo: %d damage   One short: %d"),
+				*Attack.Name, Attack.Notes.Num(), FMath::RoundToInt(Attack.BeatMs),
+				Attack.FullDamage, Attack.DamageFor(Attack.Notes.Num() - 1)),
+			FLinearColor(0.85f, 0.85f, 0.85f), CentreX, H - 130.f * UI, 1.3f * UI);
+	}
 	if (!PC->IsBusy())
 	{
-		DrawCentredText(TEXT("Start / Space: attack     D-pad or arrows left/right: change attack     Back / LB / G: change enemy"),
+		DrawCentredText(PC->IsCalibrating()
+				? TEXT("Start / Space: back to the fight     C: run the timing test again")
+				: TEXT("Start / Space: attack     Arrows left/right: change attack     G: change enemy     C: timing test"),
 			FLinearColor(0.75f, 0.75f, 0.75f), CentreX, H - 90.f * UI, 1.1f * UI);
 		DrawCentredText(TEXT("Keyboard: Q W E R D F = combo presses     S = parry     A = dodge"),
 			FLinearColor(0.6f, 0.6f, 0.6f), CentreX, H - 62.f * UI, 1.0f * UI);
 	}
 	DrawCentredText(
-		FString::Printf(TEXT("Hit window: %d ms either side      Combos: %d (%d full)"),
-			FMath::RoundToInt(ARhythmCombatController::HitWindowMs()), PC->GetCombosUsed(), PC->GetFullCombos()),
+		FString::Printf(TEXT("Hit window: %d ms either side      Timing allowance: %d ms      Combos: %d (%d full)"),
+			FMath::RoundToInt(ARhythmCombatController::HitWindowMs()), FMath::RoundToInt(ARhythmCombatController::InputOffsetMs()),
+			PC->GetCombosUsed(), PC->GetFullCombos()),
 		FLinearColor(0.6f, 0.6f, 0.6f), CentreX, H - 34.f * UI, 1.0f * UI);
 
 	// Win or lose screen.
-	if (!PC->IsBusy() && (PC->IsEnemyDefeated() || PC->IsHeroDefeated()))
+	if (!PC->IsBusy() && !PC->IsCalibrating() && (PC->IsEnemyDefeated() || PC->IsHeroDefeated()))
 	{
 		const bool bWon = !PC->IsHeroDefeated();
 		const float PanelW = W * 0.6f, PanelH = 300.f * UI;
